@@ -1,22 +1,37 @@
-# Test Chrome the way production runs it: build the bot and admin images, then
-# take a real screenshot inside each with the same init and memory limit as
-# docker-compose.yml. Meant to be a required check, so it has no paths filter.
+# Build, test and publish the Docker images the droplet runs. Builds the bot,
+# admin and pii-service images, takes a real Chrome screenshot inside the bot
+# and admin images with the same init and memory limit as docker-compose.yml,
+# and, on main only, pushes those exact tested images to GHCR. PRs never push.
+# Meant to be a required check, so it has no paths filter and no job-level if.
 # When a Dependabot update fails it, open an issue; the bot stays on its
-# current Chrome until that is resolved. Public repo, so runner minutes are
-# free; a run takes roughly 5 to 8 minutes.
+# current Chrome until that is resolved.
+# The hourly schedule exists because Dependabot PRs auto-merge with
+# GITHUB_TOKEN, and GitHub does not start workflows for events that token
+# causes, so such a merge commit never gets a push run. The scheduled run
+# checks whether the commit's image already exists and skips the rest if so.
+# Public repo, so runner minutes are free; a full run takes roughly 5 to 10
+# minutes, a scheduled no-op about 1 minute.
+# A failed push run on main is not retried by the schedule; re-run it by hand or via workflow_dispatch.
 name: Chrome test
 
 on:
   pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
+  schedule:
+    - cron: "23 * * * *"
 
 permissions:
+  actions: read
   contents: read
   issues: write
+  packages: write
 
 concurrency:
   group: chrome-test-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded PR runs, but never kill a push to GHCR halfway.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   screenshot-test:
@@ -24,25 +39,111 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Every later step is gated on this output instead of a job-level if, so
+      # the required check still reports on every PR.
+      - name: Decide whether this commit needs a build
+        id: gate
+        env:
+          EVENT: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A scheduled run also skips a commit that already failed this
+          # workflow, so a broken main is reported once, not every hour.
+          if [ "$EVENT" = "schedule" ] \
+              && docker buildx imagetools inspect "ghcr.io/mrfinnsmith/sfedits-bot:${GITHUB_SHA}" > /dev/null 2>&1; then
+            echo "Image for ${GITHUB_SHA} already published; nothing to do."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT" = "schedule" ] && [ "$(gh api \
+              "repos/$GITHUB_REPOSITORY/actions/workflows/chrome-test.yml/runs?head_sha=$GITHUB_SHA&status=failure" \
+              --jq '.total_count')" != "0" ]; then
+            echo "${GITHUB_SHA} already failed this workflow; not retrying."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # load: true puts each image in the local daemon so the tests below run
+      # against exactly what gets pushed. A missing buildcache ref is not an
+      # error for the build. PRs read the cache but never write it.
       - name: Build bot image
-        run: docker build -t sfedits-bot .
+        if: steps.gate.outputs.build == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          load: true
+          tags: ghcr.io/mrfinnsmith/sfedits-bot:ci
+          cache-from: type=registry,ref=ghcr.io/mrfinnsmith/sfedits-bot:buildcache
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=registry,ref=ghcr.io/mrfinnsmith/sfedits-bot:buildcache,mode=max' || '' }}
 
       - name: Build admin image
-        run: docker build -f admin/Dockerfile -t sfedits-admin .
+        if: steps.gate.outputs.build == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: admin/Dockerfile
+          load: true
+          tags: ghcr.io/mrfinnsmith/sfedits-admin:ci
+          cache-from: type=registry,ref=ghcr.io/mrfinnsmith/sfedits-admin:buildcache
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=registry,ref=ghcr.io/mrfinnsmith/sfedits-admin:buildcache,mode=max' || '' }}
+
+      - name: Build pii-service image
+        if: steps.gate.outputs.build == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./pii-service
+          load: true
+          tags: ghcr.io/mrfinnsmith/sfedits-pii:ci
+          cache-from: type=registry,ref=ghcr.io/mrfinnsmith/sfedits-pii:buildcache
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=registry,ref=ghcr.io/mrfinnsmith/sfedits-pii:buildcache,mode=max' || '' }}
 
       - name: Screenshot in bot image
+        if: steps.gate.outputs.build == 'true'
         run: >
           docker run --rm --init --memory=256m
           -v "$PWD/scripts/screenshot-check.js:/opt/sfedits/screenshot-check.js:ro"
-          sfedits-bot node screenshot-check.js
+          -v "$PWD/test/fixtures:/opt/sfedits/test/fixtures:ro"
+          ghcr.io/mrfinnsmith/sfedits-bot:ci node screenshot-check.js
 
       - name: Screenshot in admin image
+        if: steps.gate.outputs.build == 'true'
         run: >
           docker run --rm --init --memory=256m
           -v "$PWD/scripts/screenshot-check.js:/opt/sfedits/screenshot-check.js:ro"
-          sfedits-admin node screenshot-check.js
+          -v "$PWD/test/fixtures:/opt/sfedits/test/fixtures:ro"
+          ghcr.io/mrfinnsmith/sfedits-admin:ci node screenshot-check.js
+
+      # Push the images that were just tested, not a rebuild: retag the local
+      # :ci images and push them, so the droplet runs exactly what passed.
+      # Runs only after both screenshot steps succeed, and never on PRs.
+      - name: Publish tested images
+        if: github.event_name != 'pull_request' && steps.gate.outputs.build == 'true'
+        run: |
+          # Order matters. The schedule gate checks only bot:SHA, so bot:SHA must be pushed after
+          # admin and pii (bot:SHA existing implies the others exist), and the moving main tags go
+          # last so a half-finished publish never moves main to a commit with missing images.
+          push() {
+            docker tag "ghcr.io/mrfinnsmith/sfedits-$1:ci" "ghcr.io/mrfinnsmith/sfedits-$1:$2"
+            docker push "ghcr.io/mrfinnsmith/sfedits-$1:$2"
+          }
+          push admin "$GITHUB_SHA"
+          push pii "$GITHUB_SHA"
+          push bot "$GITHUB_SHA"
+          for svc in admin pii bot; do
+            push "$svc" main
+          done
 
       - name: Open issue for failed Dependabot update
         if: failure() && github.event.pull_request.user.login == 'dependabot[bot]'
