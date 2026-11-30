@@ -70,7 +70,7 @@ LEGACY_HEAD=""     # first deploy only: checkout HEAD before the switch, with th
 
 log() { echo "[$(date)] $*"; }
 
-state_read() { tr -d '[:space:]' < "$STATE_DIR/$1" 2>/dev/null; }
+state_read() { tr -d '[:space:]' 2>/dev/null < "$STATE_DIR/$1"; }
 
 state_write() {
   local tmp="$STATE_DIR/.$1.$$"
