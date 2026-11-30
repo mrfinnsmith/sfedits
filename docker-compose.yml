@@ -1,5 +1,6 @@
 services:
   pii-service:
+    image: ghcr.io/mrfinnsmith/sfedits-pii:${IMAGE_TAG:-main}
     build: ./pii-service
     restart: unless-stopped
     # Memory limits to prevent OOM on small droplets
@@ -13,6 +14,7 @@ services:
       start_period: 30s
 
   bot:
+    image: ghcr.io/mrfinnsmith/sfedits-bot:${IMAGE_TAG:-main}
     build: .
     depends_on:
       pii-service:
@@ -39,6 +41,7 @@ services:
     mem_reservation: 128m
 
   admin:
+    image: ghcr.io/mrfinnsmith/sfedits-admin:${IMAGE_TAG:-main}
     build:
       context: .
       dockerfile: admin/Dockerfile
