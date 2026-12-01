@@ -2,12 +2,9 @@ const assert = require('assert')
 const nock = require('nock')
 
 const API_BASE = 'https://generativelanguage.googleapis.com'
-const PRO = 'gemini-2.5-pro'
-const FLASH = 'gemini-2.5-flash'
+const { MODEL_PRIMARY: PRIMARY, MODEL_FALLBACK: FALLBACK } = require('../lib/gemini-pii-check')
 
-// Load the module fresh so its cached model choice resets for each test.
 function loadModule() {
-  delete require.cache[require.resolve('../lib/gemini-pii-check')]
   return require('../lib/gemini-pii-check')
 }
 
@@ -29,11 +26,7 @@ function timeoutError() {
 const ENTITIES = [{ type: 'US_DRIVER_LICENSE', score: 0.3, start: 0, end: 9 }]
 const POST_TEXT = '123456789 edited a page'
 
-function probePro() {
-  nock(API_BASE).get(`/v1beta/models/${PRO}`).query(true).reply(200, {})
-}
-
-describe('lib/gemini-pii-check - Pro timeout fallback to Flash', () => {
+describe('lib/gemini-pii-check - timeout fallback', () => {
   let originalKey
 
   beforeEach(() => {
@@ -49,23 +42,21 @@ describe('lib/gemini-pii-check - Pro timeout fallback to Flash', () => {
     else process.env.GEMINI_API_KEY = originalKey
   })
 
-  it('falls back to Flash when Pro times out, returning Flash verdict', async () => {
-    probePro()
-    nock(API_BASE).post(new RegExp(`/v1beta/models/${PRO}:generateContent`)).replyWithError(timeoutError())
-    const flashScope = nock(API_BASE).post(new RegExp(`/v1beta/models/${FLASH}:generateContent`))
+  it('falls back when the primary model times out, returning the fallback verdict', async () => {
+    nock(API_BASE).post(new RegExp(`/v1beta/models/${PRIMARY}:generateContent`)).replyWithError(timeoutError())
+    const fallbackScope = nock(API_BASE).post(new RegExp(`/v1beta/models/${FALLBACK}:generateContent`))
       .reply(200, geminiReply(false))
 
     const { verifyPIIWithGemini } = loadModule()
     const verdict = await verifyPIIWithGemini(POST_TEXT, ENTITIES, 'Test Article')
 
     assert.strictEqual(verdict, 'false_positive')
-    assert.ok(flashScope.isDone(), 'expected Flash to be called as fallback')
+    assert.ok(fallbackScope.isDone(), 'expected the fallback model to be called')
   })
 
-  it('returns unavailable (blocks) when both Pro and Flash time out', async () => {
-    probePro()
-    nock(API_BASE).post(new RegExp(`/v1beta/models/${PRO}:generateContent`)).replyWithError(timeoutError())
-    nock(API_BASE).post(new RegExp(`/v1beta/models/${FLASH}:generateContent`)).replyWithError(timeoutError())
+  it('returns unavailable (blocks) when both models time out', async () => {
+    nock(API_BASE).post(new RegExp(`/v1beta/models/${PRIMARY}:generateContent`)).replyWithError(timeoutError())
+    nock(API_BASE).post(new RegExp(`/v1beta/models/${FALLBACK}:generateContent`)).replyWithError(timeoutError())
 
     const { verifyPIIWithGemini } = loadModule()
     const verdict = await verifyPIIWithGemini(POST_TEXT, ENTITIES, 'Test Article')
@@ -73,44 +64,44 @@ describe('lib/gemini-pii-check - Pro timeout fallback to Flash', () => {
     assert.strictEqual(verdict, 'unavailable')
   })
 
-  it('does not fall back to Flash on a non-timeout error (e.g. HTTP 400)', async () => {
-    probePro()
-    nock(API_BASE).post(new RegExp(`/v1beta/models/${PRO}:generateContent`)).reply(400, { error: 'bad' })
-    const flashScope = nock(API_BASE).post(new RegExp(`/v1beta/models/${FLASH}:generateContent`))
+  it('does not fall back on a non-timeout error (e.g. HTTP 400)', async () => {
+    nock(API_BASE).post(new RegExp(`/v1beta/models/${PRIMARY}:generateContent`)).reply(400, { error: 'bad' })
+    const fallbackScope = nock(API_BASE).post(new RegExp(`/v1beta/models/${FALLBACK}:generateContent`))
       .reply(200, geminiReply(false))
 
     const { verifyPIIWithGemini } = loadModule()
     const verdict = await verifyPIIWithGemini(POST_TEXT, ENTITIES, 'Test Article')
 
     assert.strictEqual(verdict, 'unavailable')
-    assert.ok(!flashScope.isDone(), 'Flash should not be called on a non-timeout error')
+    assert.ok(!fallbackScope.isDone(), 'the fallback should not be called on a non-timeout error')
   })
 
-  it('sends thinkingBudget 0 to Flash but not to Pro', async () => {
-    let proBody, flashBody
-    probePro()
-    nock(API_BASE).post(new RegExp(`/v1beta/models/${PRO}:generateContent`), body => { proBody = body; return true })
+  it('names current models and sends each a thinkingLevel, never thinkingBudget', async () => {
+    let primaryBody, fallbackBody
+    nock(API_BASE).post(new RegExp(`/v1beta/models/${PRIMARY}:generateContent`), body => { primaryBody = body; return true })
       .replyWithError(timeoutError())
-    nock(API_BASE).post(new RegExp(`/v1beta/models/${FLASH}:generateContent`), body => { flashBody = body; return true })
+    nock(API_BASE).post(new RegExp(`/v1beta/models/${FALLBACK}:generateContent`), body => { fallbackBody = body; return true })
       .reply(200, geminiReply(false))
 
     const { verifyPIIWithGemini } = loadModule()
     await verifyPIIWithGemini(POST_TEXT, ENTITIES, 'Test Article')
 
-    assert.strictEqual(proBody.generationConfig.thinkingConfig, undefined, 'Pro must not get thinkingConfig (it 400s on budget 0)')
-    assert.strictEqual(flashBody.generationConfig.thinkingConfig.thinkingBudget, 0, 'Flash should disable thinking')
+    assert.ok(!/2\.5/.test(PRIMARY) && !/2\.5/.test(FALLBACK), 'the 2.5 models were shut down on 2026-12-01')
+    // Default thinking on the primary took 18-21s, past the 10s timeout.
+    assert.deepStrictEqual(primaryBody.generationConfig.thinkingConfig, { thinkingLevel: 'low' })
+    // The fallback 400s on thinkingBudget.
+    assert.deepStrictEqual(fallbackBody.generationConfig.thinkingConfig, { thinkingLevel: 'minimal' })
   })
 
-  it('does not call Flash when Pro responds in time', async () => {
-    probePro()
-    nock(API_BASE).post(new RegExp(`/v1beta/models/${PRO}:generateContent`)).reply(200, geminiReply(true))
-    const flashScope = nock(API_BASE).post(new RegExp(`/v1beta/models/${FLASH}:generateContent`))
+  it('does not call the fallback when the primary model responds in time', async () => {
+    nock(API_BASE).post(new RegExp(`/v1beta/models/${PRIMARY}:generateContent`)).reply(200, geminiReply(true))
+    const fallbackScope = nock(API_BASE).post(new RegExp(`/v1beta/models/${FALLBACK}:generateContent`))
       .reply(200, geminiReply(false))
 
     const { verifyPIIWithGemini } = loadModule()
     const verdict = await verifyPIIWithGemini(POST_TEXT, ENTITIES, 'Test Article')
 
     assert.strictEqual(verdict, 'confirmed')
-    assert.ok(!flashScope.isDone(), 'Flash should not be called when Pro succeeds')
+    assert.ok(!fallbackScope.isDone(), 'the fallback should not be called when the primary succeeds')
   })
 })

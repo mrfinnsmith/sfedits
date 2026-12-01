@@ -20,6 +20,7 @@ Google AI Studio is transitioning **paid** Gemini API usage from Postpay (billed
 sfedits calls the Gemini API in one place, `lib/gemini-pii-check.js`, as a second-opinion check when Presidio flags a post for PII. That code is built around the **free tier**:
 
 - Prefers `gemini-2.5-pro` (free with Google One / AI Pro subscription), falls back to `gemini-2.5-flash` (free tier).
+  (Superseded 2026-12-01, sfedits#66: Google shut down both 2.5 models. The check now calls `gemini-3.8-flash` at thinking level low and falls back to `gemini-3.5-flash-lite` at minimal, both billed from the prepaid balance.)
 - Uses a plain AI Studio API key (`GEMINI_API_KEY` env var), no billing plan attached.
 - Volume is tiny: one small prompt per PII-flagged post.
 
