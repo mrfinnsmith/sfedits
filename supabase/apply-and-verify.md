@@ -1,10 +1,19 @@
-# Applying `20260831000001_wikipedia_edits.sql` to project `proaulxkhgbipkcsesze`
+# Applying the `wikipedia_edits` migrations to project `proaulxkhgbipkcsesze`
 
-Target: the brand new, empty Supabase project `proaulxkhgbipkcsesze`, in its own
-organization, created with **"Automatically expose new tables" DISABLED** and
-**"Enable automatic RLS" ENABLED**.
+Migrations, in order:
 
-Repo path for the migration file: `supabase/migrations/20260831000001_wikipedia_edits.sql`.
+1. `20260831000001_wikipedia_edits.sql` creates the table (sfedits#7).
+2. `20261019000001_temporary_accounts_anonymous.sql` clears temporary-account names.
+3. `20261019000002_editor_ip_anonymous.sql` adds `ip` and `anonymous`, and replaces
+   table-wide anon SELECT with a column grant that leaves out `ip` (sfedits#22).
+4. `20261201000001_posted_to_social.sql` adds `posted_to_social` (sfedits#47).
+
+Each later migration carries its own verify queries at the bottom of the file.
+Run those right after it. The checks below describe the table as it stands after
+all four.
+
+Target project: `proaulxkhgbipkcsesze`, in its own organization, created with
+**"Automatically expose new tables" DISABLED** and **"Enable automatic RLS" ENABLED**.
 
 Nothing below prints or requires a key value. The dashboard SQL editor connects
 as the project's `postgres` role; you never paste a secret into it.
@@ -13,13 +22,15 @@ as the project's `postgres` role; you never paste a secret into it.
 
 ## 1. Apply
 
+To apply a new migration, copy it with
+`cat supabase/migrations/<file>.sql | pbcopy`, then:
+
 1. Open the Supabase dashboard and confirm the project ref in the URL is
    `proaulxkhgbipkcsesze` before doing anything. This is the whole point of the
    new project, and an accidental paste into the shared project is the one
    mistake this file cannot undo for you.
 2. Go to **SQL Editor** and open a new query.
-3. Paste the entire contents of
-   `supabase/migrations/20260831000001_wikipedia_edits.sql`. Paste all of it,
+3. Paste the entire migration file. Paste all of it,
    including the header comment; it is the documentation for why the schema is
    shaped this way and it costs nothing to store.
 4. Run it. Expect `Success. No rows returned`.
@@ -48,7 +59,7 @@ where table_schema = 'public' and table_name = 'wikipedia_edits'
 order by ordinal_position;
 ```
 
-**Pass:** exactly eight rows, in this order.
+**Pass:** exactly eleven rows, in this order.
 
 | column | type | nullable | notes |
 |---|---|---|---|
@@ -60,6 +71,9 @@ order by ordinal_position;
 | `diff_url` | text | NO | |
 | `posted_at` | timestamp with time zone | NO | |
 | `created_at` | timestamp with time zone | NO | default `now()` |
+| `ip` | text | YES | |
+| `anonymous` | boolean | YES | |
+| `posted_to_social` | boolean | NO | default `true` |
 
 And the constraints, index and comment:
 
@@ -104,9 +118,23 @@ order by grantee, privilege_type;
 - `rls_enabled = true`.
 - One policy, `posted wikipedia edits are public`, `PERMISSIVE`, roles
   `{anon,authenticated}`, `cmd = SELECT`, `qual = true`.
-- Grants are exactly: `anon SELECT`, `authenticated SELECT`,
-  `service_role INSERT`. Nothing else. In particular no `anon INSERT`, no
-  `service_role UPDATE` or `DELETE`, and no `PUBLIC` row at all.
+- Table-level grants are exactly: `service_role INSERT`, `service_role SELECT`.
+  No `anon` or `authenticated` row: they read through the column grant below.
+  In particular no `anon INSERT`, no `service_role UPDATE` or `DELETE`, and no
+  `PUBLIC` row at all.
+
+The column grant for the public key:
+
+```sql
+select grantee, column_name
+from information_schema.column_privileges
+where table_schema = 'public' and table_name = 'wikipedia_edits'
+  and grantee in ('anon', 'authenticated') and privilege_type = 'SELECT'
+order by grantee, column_name;
+```
+
+**Pass:** for each of `anon` and `authenticated`, every column except `ip`
+(ten rows each).
 
 And the identity sequence:
 
@@ -124,7 +152,7 @@ select
 ```sql
 begin;
   set local role anon;
-  select count(*) as anon_visible_rows from public.wikipedia_edits;
+  select count(*) as anon_visible_rows, count(posted_to_social) from public.wikipedia_edits;
 rollback;
 ```
 
@@ -217,7 +245,8 @@ on-conflict form, so it is worth seeing once.
 ### 2.7 The table is clean afterwards
 
 ```sql
-select count(*) as total_rows from public.wikipedia_edits;
+select count(*) as probe_rows from public.wikipedia_edits
+where diff_url like '%probe%';
 ```
 
 **Pass:** `0`. Every probe above ran inside a rolled-back transaction. If this
@@ -243,7 +272,7 @@ source .env && curl -s \
   -H "Authorization: Bearer $SUPABASE_PUBLISHABLE_KEY"
 ```
 
-**Pass:** `[]` (an empty array). A `404` with
+**Pass:** a JSON array (`[]` on an empty table, one `{"id":...}` otherwise). A `404` with
 `"Could not find the table 'public.wikipedia_edits' in the schema cache"` means
 PostgREST has not reloaded; re-run `notify pgrst, 'reload schema';` in the SQL
 editor, or restart the project under **Settings → General**. A `401`/`42501`

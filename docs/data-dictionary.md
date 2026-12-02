@@ -1,8 +1,11 @@
 # Data dictionary: `wikipedia_edits`
 
 The SF Edits bot writes one row to `public.wikipedia_edits` (Supabase) for each
-Wikipedia edit it has posted to Bluesky and Mastodon. Edits the bot held back
-in its personal-information screening are never written here. The site reads
+Wikipedia edit it has posted to Bluesky and Mastodon. A one-off backfill
+(`scripts/backfill-unposted.js`) also adds edits to watched articles that the
+bot never posted, marked `posted_to_social = false`; they passed the same
+personal-information screening a post does. Edits held back by that screening
+are never written here. The site reads
 this table to show and count the edits.
 
 The schema lives in `supabase/migrations/`. The same descriptions are stored
@@ -20,7 +23,8 @@ as Postgres column comments, so they show up in the Supabase table editor.
 | `anonymous` | boolean | yes | Whether we count the editor as anonymous. Our judgment, not a Wikipedia field. See below. |
 | `editor_country` | text | yes | Two-letter country code worked out from the IP address (MaxMind). Empty when there is no IP or it could not be placed. |
 | `diff_url` | text | no | Wikipedia's permanent link to this exact revision. Unique: one row per edit. |
-| `posted_at` | timestamptz | no | When the bot posted the edit to Bluesky and Mastodon. |
+| `posted_at` | timestamptz | no | When the bot posted the edit. For rows with `posted_to_social = false`, the time of the Wikipedia edit, since nothing was posted. |
+| `posted_to_social` | boolean | no | Whether the bot posted the edit to Bluesky or Mastodon. False only for edits added by the backfill. An edit that went out on Bluesky but failed on Mastodon counts as posted. |
 | `created_at` | timestamptz | no | When the row was written. Usually seconds after `posted_at`; a bigger gap means the bot had to retry the write. |
 
 ## `editor`

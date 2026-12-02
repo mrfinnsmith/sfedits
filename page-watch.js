@@ -12,7 +12,8 @@ const { buildFacets } = require('./lib/bluesky-utils')
 const bluesky = require('./lib/bluesky-platform')
 const mastodon = require('./lib/mastodon-platform')
 const { verifyPIIWithGemini } = require('./lib/gemini-pii-check')
-const { fetchDiffHtml, verifyDiffPage } = require('./lib/diff-page')
+const { fetchDiffHtml, verifyDiffPage, extractDiffText } = require('./lib/diff-page')
+const { requestPresidioWithRetry } = require('./lib/pii-screen')
 const { getArticleUrl, getUserContributionsUrl, langFromEditUrl } = require('./lib/wiki-url')
 const { recordEdit } = require('./lib/edit-log')
 const { recordOutcome } = require('./lib/edit-outcomes')
@@ -46,76 +47,19 @@ function writeHeartbeat(name) {
 
 
 /**
- * Extract text content from Wikipedia diff HTML
- * @param {string} html - Diff page HTML
- * @returns {string} - Concatenated diff cell text
- */
-function extractDiffText(html) {
-  // Extract text from diff table cells
-  const diffMatches = (html || '').match(/<td[^>]*class="[^"]*diff-[^"]*"[^>]*>(.*?)<\/td>/gs)
-
-  if (!diffMatches) {
-    return ''
-  }
-
-  let diffText = ''
-  for (const match of diffMatches) {
-    // Remove HTML tags and decode entities
-    let text = match
-      .replace(/<[^>]*>/g, ' ')
-      .replace(/&nbsp;/g, ' ')
-      .replace(/&lt;/g, '<')
-      .replace(/&gt;/g, '>')
-      .replace(/&amp;/g, '&')
-      .replace(/\s+/g, ' ')
-      .trim()
-
-    diffText += text + ' '
-  }
-
-  return diffText.trim()
-}
-
-/**
- * Analyze diff text for PII using PII microservice
+ * Analyze diff text for PII using PII microservice. Fails open after the
+ * retry: blocking every post on infrastructure issues defeats the purpose.
+ * The backfill (lib/pii-screen.js screenDiff) treats the same failure as an error.
  */
 async function analyzeForPII(text, blockedEntityTypes = null, retryDelayMs = 8000) {
-  const body = { text }
-  if (blockedEntityTypes) {
-    body.blocked_entity_types = blockedEntityTypes
-  }
-
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    try {
-      const response = await fetch('http://pii-service:5000/analyze', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(5000)
-      })
-
-      if (!response.ok) {
-        throw new Error(`PII service returned ${response.status}`)
-      }
-
-      return await response.json()
-    } catch (error) {
-      console.error(`PII analysis error (attempt ${attempt}):`, error.message)
-      if (attempt === 1) {
-        // A timed-out first request still forces the service to page its
-        // model back in from swap (~12s measured), so wait out the page-in
-        // and retry against a warm worker.
-        await new Promise(resolve => setTimeout(resolve, retryDelayMs))
-      }
+  try {
+    return await requestPresidioWithRetry(text, blockedEntityTypes, retryDelayMs)
+  } catch {
+    console.error('⚠ Allowing post through - PII screening unavailable')
+    return {
+      has_pii: false,
+      entities: []
     }
-  }
-
-  // On repeated timeout/error, log but allow post through
-  // Blocking every post on infrastructure issues defeats the purpose
-  console.error('⚠ Allowing post through - PII screening unavailable')
-  return {
-    has_pii: false,
-    entities: []
   }
 }
 

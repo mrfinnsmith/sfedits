@@ -29,6 +29,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { fetchAuthorFeed } = require('../lib/bluesky-feed');
 
 // Parse command-line arguments
 let mode = 'dry-run';
@@ -172,38 +173,8 @@ function parsePost(postRecord) {
 /**
  * Fetch posts from the public AT Protocol endpoint, paginating with cursor.
  */
-async function fetchPostsLive() {
-  const actor = 'sfedits.bsky.social';
-  const posts = [];
-  let cursor = null;
-
-  // Fetch pages up to a reasonable limit
-  for (let page = 0; page < 50; page++) {
-    const url = new URL('https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed');
-    url.searchParams.set('actor', actor);
-    url.searchParams.set('limit', '100');
-    if (cursor) {
-      url.searchParams.set('cursor', cursor);
-    }
-
-    const response = await fetch(url.toString());
-    if (!response.ok) {
-      throw new Error(`Failed to fetch page ${page}: ${response.status} ${response.statusText}`);
-    }
-
-    const data = await response.json();
-    if (!data.feed || data.feed.length === 0) {
-      break;
-    }
-
-    posts.push(...data.feed);
-    cursor = data.cursor;
-    if (!cursor) {
-      break;
-    }
-  }
-
-  return posts;
+function fetchPostsLive() {
+  return fetchAuthorFeed('sfedits.bsky.social');
 }
 
 /**
