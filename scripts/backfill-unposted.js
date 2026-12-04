@@ -30,14 +30,13 @@ const { getLatestRevisions, listRevisions } = require('../lib/wikipedia-api')
 const { readOutcomes, DEFAULT_OUTCOMES_PATH } = require('../lib/edit-outcomes')
 const { config: supabaseConfig, buildEditRow, insertEditRow, listRecordedDiffUrls } = require('../lib/edit-log')
 const { fetchAuthorFeed } = require('../lib/bluesky-feed')
-const { fetchDiffPage, extractDiffText } = require('../lib/diff-page')
-const { screenDiff } = require('../lib/pii-screen')
+const { screenDiffUrl } = require('../lib/pii-screen')
 const { buildDiffUrl } = require('../lib/wiki-url')
 const { appendJsonl, readJsonl } = require('../lib/jsonl-log')
 const logic = require('../lib/backfill-unposted')
+const { REVISION_PROPS } = require('../lib/missed-edits')
 
 const { STATUS } = logic
-const RVPROP = 'ids|timestamp|user|sha1|size|comment|flags'
 const NO_TRIM_BYTES = 100 * 1024 * 1024
 
 function outDir() {
@@ -101,7 +100,7 @@ async function collectWiki(lang, titles, sources, sinceMs, tally) {
   for (const title of titles) {
     const rev = latest[title]
     if (!rev || !(Date.parse(rev.timestamp) >= sinceMs)) continue
-    const { revisions, older } = await listRevisions(lang, title, { since: sinceMs, rvprop: RVPROP })
+    const { revisions, older } = await listRevisions(lang, title, { since: sinceMs, rvprop: REVISION_PROPS })
     revisions.forEach((r, i) => {
       const parent = i + 1 < revisions.length ? revisions[i + 1] : older
       const result = logic.classifyRevision({ lang, title, rev: r, parent, ...sources })
@@ -131,22 +130,14 @@ async function collectEntries(watchlist, sources, sinceMs) {
   return { entries, failedWikis, tally }
 }
 
-async function screenOne(entry, opts) {
-  let page
-  try {
-    page = await fetchDiffPage(entry.diff_url)
-  } catch (err) {
-    return { verdict: 'error', reason: `diff fetch: ${err.message}`, entities: [] }
-  }
-  if (page.status !== 200) return { verdict: 'error', reason: `diff fetch: HTTP ${page.status}`, entities: [] }
-  const result = await screenDiff({
-    html: page.html,
+function screenOne(entry, opts) {
+  return screenDiffUrl({
+    diffUrl: entry.diff_url,
     page: entry.page,
     blockedEntityTypes: opts.blockedEntityTypes,
     useGemini: opts.useGemini,
     geminiLogFile: file('gemini-checks.log')
   })
-  return { ...result, diff_chars: extractDiffText(page.html).length }
 }
 
 // A cached safe or flagged verdict is final. needs_gemini is reused until a

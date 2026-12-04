@@ -1,7 +1,9 @@
-// Finds watched-page revisions the bot never posted and DMs a summary (sfedits#44).
-// Runs every 15 minutes via scripts/missed-edits-cron.sh in a throwaway container of
-// the bot image. It must not load page-watch.js or puppeteer: it only talks to the
-// Wikipedia API, the DM senders and healthchecks.io.
+// Finds watched-page revisions the bot never posted and DMs a summary (sfedits#44),
+// then screens them and adds the safe ones to the edit log as not posted (sfedits#47,
+// see lib/log-missed-edits.js). Runs every 15 minutes via scripts/missed-edits-cron.sh
+// in a throwaway container of the bot image. It must not load page-watch.js or
+// puppeteer: it only talks to the Wikipedia API, pii-service, Gemini, Supabase, the
+// DM senders and healthchecks.io.
 const fs = require('fs')
 const path = require('path')
 const { getConfig } = require('../lib/config')
@@ -9,6 +11,7 @@ const { getLatestRevisions, listRevisions } = require('../lib/wikipedia-api')
 const { readOutcomes, DEFAULT_OUTCOMES_PATH } = require('../lib/edit-outcomes')
 const { appendJsonl } = require('../lib/jsonl-log')
 const missedEdits = require('../lib/missed-edits')
+const { logMissedEdits } = require('../lib/log-missed-edits')
 
 const DATA_DIR = path.join(__dirname, '..', 'data')
 const PING_TIMEOUT_MS = 10000
@@ -21,6 +24,10 @@ function statePath() {
 
 function logPath() {
   return process.env.MISSED_EDITS_LOG_PATH || path.join(DATA_DIR, 'missed-edits.jsonl')
+}
+
+function geminiLogPath() {
+  return process.env.MISSED_EDITS_GEMINI_LOG_PATH || path.join(DATA_DIR, 'missed-edits-gemini.log')
 }
 
 function outcomesPath() {
@@ -115,9 +122,9 @@ function recordNewMissed(state, missed, now, file) {
   }
 }
 
-function blueskyPayload(pending) {
+function blueskyPayload(pending, build) {
   const { RichText } = require('@atproto/api')
-  const text = missedEdits.buildAlertMessage(pending, BLUESKY_MAX_LENGTH)
+  const text = build(pending, BLUESKY_MAX_LENGTH)
   const rt = new RichText({ text })
   rt.detectFacetsWithoutResolution()
   return { text, facets: rt.facets }
@@ -126,13 +133,14 @@ function blueskyPayload(pending) {
 // Both platforms are tried; one delivery is enough to call the alert delivered.
 // The DM libraries are required here, not at the top: together they add ~65MB,
 // and most runs have nothing to send, so they stay well under the 96MB cap.
-async function sendAlerts(account, pending, deps = {}) {
+// build(items, maxLength) makes the message text; the default is the missed-edit alert.
+async function sendAlerts(account, pending, deps = {}, build = missedEdits.buildAlertMessage) {
   const dm = deps.sendBlueskyDm && deps.sendMastodonDm ? {} : require('../lib/dm-alert')
   const sendBluesky = deps.sendBlueskyDm || dm.sendBlueskyDm
   const sendMastodon = deps.sendMastodonDm || dm.sendMastodonDm
   const recipient = (account.pii_alerts && account.pii_alerts.mastodon_recipient) || ''
-  const bsky = blueskyPayload(pending)
-  const mastodonText = missedEdits.buildAlertMessage(pending, MASTODON_MAX_LENGTH - ('@' + recipient + ' ').length)
+  const bsky = blueskyPayload(pending, build)
+  const mastodonText = build(pending, MASTODON_MAX_LENGTH - ('@' + recipient + ' ').length)
   const [bskyOk, mastodonOk] = await Promise.all([
     sendBluesky(account, bsky.text, bsky.facets),
     sendMastodon(account, mastodonText)
@@ -159,11 +167,36 @@ async function ping(url, ok, body, fetchFn = fetch) {
   }
 }
 
-function pingBody(failedWikis, dmFailed) {
+function pingBody(failedWikis, dmFailed, logProblems = []) {
   const parts = []
   if (failedWikis.length > 0) parts.push(`wiki check failed: ${failedWikis.join(', ')}`)
   if (dmFailed) parts.push('DM delivery failed')
+  parts.push(...logProblems)
   return parts.join('; ')
+}
+
+// Screens pending missed edits and adds the safe ones to the edit log. Never throws:
+// a problem here must not stop the missed-edit alerts.
+async function logToEditLog(state, account, now, deps) {
+  const entries = Object.values(state.missed).map(missedEdits.initLog)
+  try {
+    const log = deps.logMissedEdits || logMissedEdits
+    return (await log({ entries, account, now, geminiLogFile: geminiLogPath(), deps })).problems
+  } catch (err) {
+    return [`edit log: ${err.message}`]
+  }
+}
+
+// One DM for edits whose screening failed MAX_LOG_ATTEMPTS times. Returns a problem
+// when it could not be delivered; it is retried next run.
+async function alertLogFailures(state, account, now, deps) {
+  const failed = Object.values(state.missed)
+    .filter(e => e.log && e.log.status === missedEdits.LOG_STATUS.GAVE_UP && !e.log.alertedAt)
+  if (failed.length === 0) return []
+  const { delivered } = await sendAlerts(account, failed, deps, missedEdits.buildLogFailureMessage)
+  if (!delivered) return ['edit log failure DM not delivered']
+  failed.forEach(entry => { entry.log.alertedAt = now })
+  return []
 }
 
 async function runCheck({ now = Date.now(), config, deps = {}, pingUrl = process.env.HEALTHCHECKS_PING_URL } = {}) {
@@ -190,12 +223,17 @@ async function runCheck({ now = Date.now(), config, deps = {}, pingUrl = process
   }
   const dmFailed = pending.length > 0 && !delivered
 
+  // After the alert, so screening never delays it.
+  const logProblems = await logToEditLog(state, account, now, deps)
+  logProblems.push(...await alertLogFailures(state, account, now, deps))
+  logProblems.forEach(problem => console.error(`[missed-edits] ${problem}`))
+
   if (failedWikis.length === 0) state.lastSuccessAt = now
   saveState(statePath(), missedEdits.pruneState(state, now))
 
-  const ok = failedWikis.length === 0 && !dmFailed
+  const ok = failedWikis.length === 0 && !dmFailed && logProblems.length === 0
   if (!pingUrl) console.log('[missed-edits] HEALTHCHECKS_PING_URL not set, skipping ping')
-  const pinged = pingUrl ? await ping(pingUrl, ok, pingBody(failedWikis, dmFailed), deps.fetch) : false
+  const pinged = pingUrl ? await ping(pingUrl, ok, pingBody(failedWikis, dmFailed, logProblems), deps.fetch) : false
 
   const summary = {
     time: new Date(now).toISOString(),
@@ -206,6 +244,7 @@ async function runCheck({ now = Date.now(), config, deps = {}, pingUrl = process
     pending: pending.length,
     delivered,
     dmFailed,
+    logProblems,
     pinged
   }
   console.log(`[missed-edits] ${summary.time} window=${summary.windowStart} wikis=${checked} failed=${failedWikis.length}${failedWikis.length ? `(${failedWikis.join(',')})` : ''} new=${missed.length} pending=${pending.length} delivered=${delivered}`)
@@ -234,6 +273,8 @@ module.exports = {
   collectMissed,
   recordNewMissed,
   sendAlerts,
+  logToEditLog,
+  alertLogFailures,
   ping,
   runCheck,
   main

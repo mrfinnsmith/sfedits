@@ -216,6 +216,68 @@ describe('scripts/missed-edits', function() {
     assert.deepEqual(seen, ['Foo'])
   })
 
+  describe('edit log (sfedits#47)', function() {
+    it('gives every missed edit an edit-log status and passes it to the logger', async function() {
+      seedState()
+      const { deps } = fakeDeps(fakeApi())
+      let seen = null
+      deps.logMissedEdits = async ({ entries }) => { seen = entries; return { problems: [] } }
+      await script.runCheck({ now: NOW, config: config(), deps })
+      assert.lengthOf(seen, 1)
+      assert.equal(seen[0].key, 'en:500')
+      assert.isObject(readState().missed['en:500'].log)
+    })
+
+    it('pings /fail with the problem but still sends the missed-edit alert', async function() {
+      seedState()
+      const { deps, dm } = fakeDeps(fakeApi())
+      deps.logMissedEdits = async () => ({ problems: ['edit log not configured: GEMINI_API_KEY not set'] })
+      const summary = await script.runCheck({ now: NOW, config: config(), deps, pingUrl: 'https://hc.test/abc' })
+      assert.isTrue(summary.delivered)
+      assert.equal(dm.bsky.length, 1)
+      assert.equal(dm.pings[0].url, 'https://hc.test/abc/fail')
+      assert.include(dm.pings[0].opts.body, 'GEMINI_API_KEY')
+    })
+
+    it('turns a logger crash into a problem instead of failing the run', async function() {
+      seedState()
+      const { deps, dm } = fakeDeps(fakeApi())
+      deps.logMissedEdits = async () => { throw new Error('kaboom') }
+      const summary = await script.runCheck({ now: NOW, config: config(), deps, pingUrl: 'https://hc.test/abc' })
+      assert.deepEqual(summary.logProblems, ['edit log: kaboom'])
+      assert.equal(dm.bsky.length, 1)
+    })
+
+    it('DMs once about an edit whose screening kept failing', async function() {
+      seedState()
+      const { deps, dm } = fakeDeps(fakeApi())
+      deps.logMissedEdits = async ({ entries }) => {
+        entries.forEach(e => { e.log = { ...e.log, status: 'gave_up', reason: 'PII service: timed out' } })
+        return { problems: [] }
+      }
+      await script.runCheck({ now: NOW, config: config(), deps, pingUrl: 'https://hc.test/abc' })
+      const failureDms = () => dm.bsky.filter(m => m.text.includes('could not add'))
+      assert.lengthOf(failureDms(), 1)
+      assert.include(failureDms()[0].text, 'Foo (en): PII service: timed out')
+      assert.equal(readState().missed['en:500'].log.alertedAt, NOW)
+
+      await script.runCheck({ now: NOW + 15 * MIN, config: config(), deps, pingUrl: 'https://hc.test/abc' })
+      assert.lengthOf(failureDms(), 1)
+    })
+
+    it('retries the screening-failure DM when it was not delivered', async function() {
+      seedState()
+      const failing = fakeDeps(fakeApi(), { bsky: false, mastodon: false })
+      failing.deps.logMissedEdits = async ({ entries }) => {
+        entries.forEach(e => { e.log = { ...e.log, status: 'gave_up', reason: 'x' } })
+        return { problems: [] }
+      }
+      const summary = await script.runCheck({ now: NOW, config: config(), deps: failing.deps, pingUrl: 'https://hc.test/abc' })
+      assert.include(summary.logProblems, 'edit log failure DM not delivered')
+      assert.isUndefined(readState().missed['en:500'].log.alertedAt)
+    })
+  })
+
   describe('ping', function() {
     it('returns false without calling fetch when the URL is empty', async function() {
       let called = false
